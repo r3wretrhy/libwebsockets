@@ -1036,6 +1036,21 @@ int main(int argc, const char **argv)
 			{ "host.com?key=val", "", "host.com", "?key=val", 0, 0 },
 			{ "http://+/var/run/mysocket:/my/path", "http", "+/var/run/mysocket", "my/path", 0, 1 },
 			{ "http://host.com", "http", "host.com", "/", 80, 0 },
+			/* userinfo is not the host, and a port in it is not the port */
+			{ "http://user:pass@h.example/a", "http", "h.example", "a", 80, 0 },
+			{ "http://evil.example:80@good.example/a", "http", "good.example", "a", 80, 0 },
+			{ "https://user@[::1]:8443/p", "https", "::1", "p", 8443, 0 },
+			{ "ws://h.example:8080?z=1", "ws", "h.example", "?z=1", 8080, 0 },
+			{ "http://host.example:/p", "http", "host.example", "p", 80, 0 },
+			/* '+' '@' is an abstract unix socket, not userinfo */
+			{ "http://+@abstract:/my/path", "http", "+@abstract", "my/path", 0, 1 },
+		};
+		static const char * const reject_ports[] = {
+			"http://host.example:99999/a",
+			"http://host.example:65536/",
+			"http://host.example:80abc/a",
+			"http://host.example:0/a",
+			"http://host.example:-1/a",
 		};
 		int t;
 
@@ -1072,6 +1087,90 @@ int main(int argc, const char **argv)
                 fail++;
             }
 		}
+
+		for (t = 0; t < (int)LWS_ARRAY_SIZE(reject_ports); t++) {
+			lws_parse_uri_t *u = lws_parse_uri_create(reject_ports[t]);
+
+			if (u) {
+				lwsl_err("%s: reject %d accepted host '%s' port %d\n",
+					 __func__, t, u->host, u->port);
+				fail++;
+				lws_parse_uri_destroy(&u);
+			}
+		}
+	}
+
+	/*
+	 * lws_parse_uri() is the in-place splitter.  A '?' with no '/' before
+	 * it is a legal end of the authority, and userinfo is not the host.
+	 */
+	{
+		struct {
+			const char *uri;
+			const char *scheme;
+			const char *host;
+			const char *path;
+			int port;
+		} old_ok[] = {
+			{ "wss://xcx-login.example.com?ip=s325&port=8061",
+			  "wss", "xcx-login.example.com", "?ip=s325&port=8061", 443 },
+			{ "http://user:pass@h.example/a",
+			  "http", "h.example", "a", 80 },
+			{ "ws://h.example:8080?z=1",
+			  "ws", "h.example", "?z=1", 8080 },
+			{ "https://h.example/a/b",
+			  "https", "h.example", "a/b", 443 },
+			{ "http://+/var/run/mysocket:/my/path",
+			  "http", "+/var/run/mysocket", "my/path", 0 },
+			{ "http://evil.example:80@good.example/a",
+			  "http", "good.example", "a", 80 },
+			{ "wss://[::1]:8080/a",
+			  "wss", "::1", "a", 8080 },
+			{ "http://h.example:/p",
+			  "http", "h.example", "p", 80 },
+			{ "http://+@abstract:/my/path",
+			  "http", "+@abstract", "my/path", 0 },
+		};
+		int t;
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+		for (t = 0; t < (int)LWS_ARRAY_SIZE(old_ok); t++) {
+			char buf[128];
+			const char *prot = NULL, *ads = NULL, *path = NULL;
+			int url_port = -1;
+
+			lws_strncpy(buf, old_ok[t].uri, sizeof(buf));
+			if (lws_parse_uri(buf, &prot, &ads, &url_port, &path) ||
+			    !prot || strcmp(prot, old_ok[t].scheme) ||
+			    !ads || strcmp(ads, old_ok[t].host) ||
+			    !path || strcmp(path, old_ok[t].path) ||
+			    url_port != old_ok[t].port) {
+				lwsl_err("%s: old parse %d: '%s' '%s' %d '%s'\n",
+					 __func__, t, prot ? prot : "?",
+					 ads ? ads : "?", url_port,
+					 path ? path : "?");
+				fail++;
+			}
+		}
+
+		{
+			char buf[64];
+			const char *prot, *ads, *path;
+			int url_port = -1;
+
+			lws_strncpy(buf, "http://h.example:99999/a", sizeof(buf));
+			if (!lws_parse_uri(buf, &prot, &ads, &url_port, &path)) {
+				lwsl_err("%s: old parse accepted port %d\n",
+					 __func__, url_port);
+				fail++;
+			}
+		}
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 	}
 
 	p = lws_cmdline_option(argc, argv, switches[LWS_SW_S].sw);
