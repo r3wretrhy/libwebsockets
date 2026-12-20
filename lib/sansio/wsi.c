@@ -1490,7 +1490,8 @@ void lws_role_transition(struct lws *wsi, enum lwsi_role role,
 int lws_parse_uri(char *p, const char **prot, const char **ads, int *port,
 		const char **path) {
 	const char *end;
-	char unix_skt = 0;
+	char *start = p, *ae, *at, *q;
+	char unix_skt = 0, host_done = 0;
 
 	/* cut up the location into address, port and path */
 	*prot = p;
@@ -1513,24 +1514,92 @@ int lws_parse_uri(char *p, const char **prot, const char **ads, int *port,
 	else if (!strcmp(*prot, "https") || !strcmp(*prot, "wss"))
 		*port = 443;
 
+	/*
+	 * RFC 3986 authority is [userinfo "@"] host [":" port].  This api
+	 * has nowhere to put userinfo, so the host starts after the last '@'
+	 * before '/' or '?'.  A unix socket name starts with '+' and an '@'
+	 * in it is the abstract-namespace mark, not userinfo.
+	 */
+	if (!unix_skt) {
+		ae = p;
+		while (*ae && *ae != '/' && *ae != '?')
+			ae++;
+		at = NULL;
+		for (q = p; q < ae; q++)
+			if (*q == '@')
+				at = q;
+		if (at) {
+			*at = '\0';
+			p = at + 1;
+			*ads = p;
+		}
+	}
+
 	if (*p == '[') {
 		++(*ads);
 		while (*p && *p != ']')
 			p++;
 		if (*p)
 			*p++ = '\0';
+		host_done = 1;
 	} else
-		while (*p && *p != ':' && (unix_skt || *p != '/'))
+		while (*p && *p != ':' &&
+		       (unix_skt || (*p != '/' && *p != '?')))
 			p++;
 
 	if (*p == ':') {
 		*p++ = '\0';
-		*port = atoi(p);
-		while (*p && *p != '/')
-			p++;
+		host_done = 1;
+		if (unix_skt)
+			/* colon ends the socket name; what follows is the path */
+			*port = 0;
+		else {
+			char *ps = p;
+			unsigned long pv = 0;
+
+			while (*p >= '0' && *p <= '9') {
+				pv = pv * 10ul + (unsigned)(*p - '0');
+				if (pv > 65535ul)
+					return 1;
+				p++;
+			}
+			/*
+			 * ':' then '/' or '?' or the end is an empty port:
+			 * the scheme default stands.  A port of 0, a value
+			 * past 65535, or trailing junk is not a port.
+			 */
+			if (p == ps) {
+				if (*p && *p != '/' && *p != '?')
+					return 1;
+			} else if (!pv || (*p && *p != '/' && *p != '?'))
+				return 1;
+			else
+				*port = (int)pv;
+		}
 	}
+
 	*path = "/";
-	if (*p) {
+	if (*p == '?' && !host_done) {
+		/*
+		 * The authority ended on '?'.  The host has to be a C string
+		 * and the '?' has to stay, because it is the path (the leading
+		 * '/' this api drops is not there to drop).  One byte in front
+		 * of the host is spare: the second '/' of "://", or the NUL
+		 * that ended userinfo.  Shift the host back into it.
+		 */
+		if (p != (char *)*ads && (char *)*ads > start) {
+			char *a = (char *)*ads;
+			size_t hlen = (size_t)(p - a);
+
+			memmove(a - 1, a, hlen);
+			a[hlen - 1] = '\0';
+			*ads = a - 1;
+			*path = p;
+		} else
+			return 1;
+	} else if (*p == '?')
+		*path = p;
+	else if (*p) {
 		*p++ = '\0';
 		if (*p)
 			*path = p;
@@ -1574,13 +1643,32 @@ lws_parse_uri_create(const char *uri)
 	if (*p == '+')
 		unix_skt = 1;
 
-	const char *ads = p;
 	if (u->scheme[0]) {
 		if (!strcmp(u->scheme, "http") || !strcmp(u->scheme, "ws"))
 			u->port = 80;
 		else if (!strcmp(u->scheme, "https") || !strcmp(u->scheme, "wss"))
 			u->port = 443;
 	}
+
+	/*
+	 * RFC 3986: authority is [userinfo "@"] host [":" port].  The host is
+	 * what follows the last '@' before '/' or '?'.  A unix socket address
+	 * starts with '+' and its '@' is the abstract-namespace mark, not
+	 * userinfo.
+	 */
+	if (!unix_skt) {
+		const char *ae = p, *at = NULL, *q;
+
+		while (*ae && *ae != '/' && *ae != '?')
+			ae++;
+		for (q = p; q < ae; q++)
+			if (*q == '@')
+				at = q;
+		if (at)
+			p = at + 1;
+	}
+
+	const char *ads = p;
 
 	u->host = dest;
 	if (*p == '[') {
@@ -1607,9 +1695,37 @@ lws_parse_uri_create(const char *uri)
 
 	if (*p == ':') {
 		p++;
-		u->port = (uint16_t)atoi(p);
-		while (*p && *p != '/' && *p != '?')
-			p++;
+		if (unix_skt)
+			/* colon ends the socket name; what follows is the path */
+			u->port = 0;
+		else {
+			const char *ps = p;
+			unsigned long pv = 0;
+
+			while (*p >= '0' && *p <= '9') {
+				pv = pv * 10ul + (unsigned)(*p - '0');
+				if (pv > 65535ul) {
+					lws_free(u);
+
+					return NULL;
+				}
+				p++;
+			}
+			/*
+			 * An empty port keeps the scheme default.  0, a value
+			 * past 65535, or trailing junk is not a port: guessing
+			 * one (atoi stops early, and a uint16_t cast wraps)
+			 * connects somewhere the URL did not name.
+			 */
+			if ((p != ps && (!pv || (*p && *p != '/' && *p != '?'))) ||
+			    (p == ps && *p && *p != '/' && *p != '?')) {
+				lws_free(u);
+
+				return NULL;
+			}
+			if (p != ps)
+				u->port = (uint16_t)pv;
+		}
 	}
 
 	u->unix_skt = unix_skt;
